@@ -299,6 +299,35 @@ def lambda_handler(event, context):
                 pk, user_id, read_body(event)
             )
 
+        delete_match = re.fullmatch(
+            r"/notes/([a-f0-9-]{36})", path
+        )
+
+        if method == "DELETE" and delete_match:
+            key = {
+                "pk": pk,
+                "sk": f"NOTE#{delete_match.group(1)}"
+            }
+
+            item = table.get_item(
+                Key=key, ConsistentRead=True
+            ).get("Item")
+
+            if not item:
+                raise APIError(404, "Note not found")
+
+            if item.get("status") == "PENDING":
+                raise APIError(409, "File is still processing")
+
+            s3.delete_object(
+                Bucket=bucket,
+                Key=item["object_key"]
+            )
+
+            table.delete_item(Key=key)
+
+            return response(200, {"deleted": True})
+
         note_match = re.fullmatch(
             r"/notes/([a-f0-9-]{36})/download", path
         )

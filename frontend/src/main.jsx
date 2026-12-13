@@ -164,6 +164,16 @@ function App() {
     })
   }
 
+  function deleteNote(note) {
+    if (!window.confirm('Permanently delete this note?')) return
+
+    run(async () => {
+      await api(`/notes/${note.note_id}`, 'DELETE')
+      await refresh()
+      setMessage('Note deleted successfully.')
+    })
+  }
+
   function downloadNote(note) {
     run(async () => {
       const result = await api(
@@ -438,6 +448,14 @@ function App() {
                   onClick={() => downloadNote(note)}
                 >
                   Download
+                </button>
+
+                <button
+                  className="danger"
+                  disabled={busy || note.status === 'PENDING'}
+                  onClick={() => deleteNote(note)}
+                >
+                  Delete
                 </button>
               </div>
             ))}
