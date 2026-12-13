@@ -1,0 +1,167 @@
+name: Multi-Cloud CI/CD
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: study-planner-cloud
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  AWS_REGION: eu-north-1
+  GCP_PROJECT: project-6d9deaa4-3e6d-4dc4-924
+  GCP_REGION: europe-west1
+
+jobs:
+  pipeline:
+    name: Checks, Terraform and Deployment
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    if: >
+      github.event_name == 'push' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: '1.17.3'
+          terraform_wrapper: false
+
+      - name: Python syntax checks
+        run: |
+          python3.12 -m py_compile \
+            backend/auth.py \
+            backend/handler.py \
+            functions/upload_processor/handler.py
+
+      - name: Build backend package
+        run: bash backend/build.sh
+
+      - name: Frontend checks and build
+        run: |
+          npm --prefix frontend ci
+          node --check frontend/server.js
+          npm --prefix frontend run build
+
+      - name: Terraform formatting check
+        run: terraform fmt -check -recursive infra
+
+      - name: Authenticate to AWS through OIDC
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          aws-region: eu-north-1
+          role-to-assume: arn:aws:iam::289981265139:role/cloud-study-github-${{ github.event_name == 'push' && 'deploy' || 'plan' }}
+          role-session-name: GitHubActions
+
+      - name: Authenticate to Google Cloud through OIDC
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: project-6d9deaa4-3e6d-4dc4-924
+          workload_identity_provider: projects/927376603347/locations/global/workloadIdentityPools/study-planner-github/providers/github-actions
+          service_account: study-github-${{ github.event_name == 'push' && 'deploy' || 'plan' }}@project-6d9deaa4-3e6d-4dc4-924.iam.gserviceaccount.com
+
+      - name: Setup Google Cloud SDK
+        uses: google-github-actions/setup-gcloud@v3
+
+      - name: Verify cloud identities
+        run: |
+          aws sts get-caller-identity
+          gcloud auth list
+
+      - name: Terraform initialization and validation
+        run: |
+          for stack in aws gcp; do
+            terraform -chdir="infra/$stack" init -input=false
+            terraform -chdir="infra/$stack" validate
+          done
+
+      - name: Get currently deployed frontend image
+        if: github.event_name == 'pull_request'
+        run: |
+          IMAGE=$(gcloud run services describe cloud-study-planner \
+            --region="$GCP_REGION" \
+            --format='value(spec.template.spec.containers[0].image)')
+          test -n "$IMAGE"
+          echo "TF_VAR_frontend_image=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Terraform plan - AWS
+        if: github.event_name == 'pull_request'
+        run: |
+          terraform -chdir=infra/aws plan \
+            -input=false -lock=false -no-color
+
+      - name: Terraform plan - Google Cloud
+        if: github.event_name == 'pull_request'
+        run: |
+          terraform -chdir=infra/gcp plan \
+            -input=false -lock=false -no-color
+
+      - name: Deploy AWS infrastructure and backend
+        if: github.event_name == 'push'
+        run: |
+          terraform -chdir=infra/aws plan -out=deploy.tfplan
+          terraform -chdir=infra/aws apply deploy.tfplan
+
+      - name: Build and push frontend container
+        if: github.event_name == 'push'
+        run: |
+          REGISTRY=europe-west1-docker.pkg.dev
+          IMAGE="$REGISTRY/$GCP_PROJECT/study-planner/frontend:$GITHUB_SHA"
+
+          gcloud auth configure-docker "$REGISTRY" --quiet
+
+          docker build -t "$IMAGE" frontend
+          docker push "$IMAGE"
+
+          DIGEST=$(gcloud artifacts docker images describe "$IMAGE" \
+            --format='value(image_summary.fully_qualified_digest)')
+
+          test -n "$DIGEST"
+          echo "TF_VAR_frontend_image=$DIGEST" >> "$GITHUB_ENV"
+
+      - name: Deploy Google Cloud infrastructure
+        if: github.event_name == 'push'
+        run: |
+          terraform -chdir=infra/gcp plan -out=deploy.tfplan
+          terraform -chdir=infra/gcp apply deploy.tfplan
+
+      - name: Multi-cloud smoke test
+        if: github.event_name == 'push'
+        run: |
+          URL=$(terraform -chdir=infra/gcp output -raw frontend_url)
+
+          curl --fail --retry 3 "$URL/api/health"
+
+          STATUS=$(curl -s -o /dev/null -w '%{http_code}' \
+            "$URL/api/tasks")
+
+          test "$STATUS" = "401"
+
+          echo "Multi-cloud deployment verified."
