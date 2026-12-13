@@ -133,7 +133,8 @@ resource "aws_iam_role_policy" "read" {
         Effect = "Allow"
         Action = [
           "lambda:Get*",
-          "lambda:ListTags"
+          "lambda:ListTags",
+          "lambda:ListVersionsByFunction"
         ]
         Resource = local.lambda_arns
       },
